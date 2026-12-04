@@ -1,0 +1,33 @@
+const { JSDOM } = require("jsdom"); const fs = require("fs"); const vm = require("vm"); const assert = require("assert");
+const dom = new JSDOM("<body></body>", { runScripts: "outside-only", url: "https://contest.example/p" });
+const w = dom.window; const sent = []; const store = { activeSession: "ABC123" }; let changeCb;
+w.chrome = { runtime: { sendMessage: (m) => { sent.push(m); return Promise.resolve(); }, onMessage: { addListener() {} } },
+  storage: { local: { get: (k, cb) => cb({ ...store }) }, onChanged: { addListener: (f) => changeCb = f } } };
+w.document.documentElement.requestFullscreen = () => Promise.resolve();
+vm.runInContext(fs.readFileSync(require("path").join(__dirname, "..", "extension", "content.js"), "utf8"), dom.getInternalVMContext());
+const d = w.document; const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+(async () => {
+  assert(d.getElementById("cp-proctor-start-btn"), "button shown when in a session and not in a contest");
+  // fullscreen exit while NOT in a contest -> ignored
+  Object.defineProperty(d, "fullscreenElement", { value: null, configurable: true });
+  d.dispatchEvent(new w.Event("fullscreenchange"));
+  d.dispatchEvent(new w.KeyboardEvent("keydown", { key: "s" }));
+  d.dispatchEvent(new w.Event("visibilitychange"));
+  assert.strictEqual(sent.length, 0); assert(!d.getElementById("cp-proctor-overlay"));
+  console.log("PASS no monitoring / no violations outside a contest (YouTube-fullscreen bug)");
+
+  // contest becomes active
+  changeCb({ contestActive: { newValue: true } }, "local");
+  assert(!d.getElementById("cp-proctor-start-btn"), "button hidden mid-contest");
+  d.dispatchEvent(new w.KeyboardEvent("keydown", { key: "SECRET" }));
+  d.dispatchEvent(new w.Event("fullscreenchange"));
+  assert.deepStrictEqual(sent.map(m => m.type), ["FULLSCREEN_EXIT"]);
+  assert(d.getElementById("cp-proctor-overlay"), "lockdown overlay shown during contest");
+  assert(!JSON.stringify(sent).includes("SECRET"), "key value never sent");
+  console.log("PASS contest active: fullscreen exit reported + overlay; key values never captured");
+
+  // kicked -> no start button
+  changeCb({ contestActive: { newValue: false }, kicked: { newValue: true } }, "local");
+  assert(!d.getElementById("cp-proctor-start-btn")); console.log("PASS kicked users get no start button");
+  process.exit(0);
+})().catch(e => { console.error("TEST FAILED:", e); process.exit(1); });
