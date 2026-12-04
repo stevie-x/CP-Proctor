@@ -1,39 +1,96 @@
--- CP Proctor — Row Level Security policies
+-- CP Proctor — schema hardening + Row Level Security
 -- ============================================================
--- Run this in Supabase SQL Editor (Project > SQL Editor > New query).
--- Right now these tables have RLS OFF, which means anyone with your
--- project's anon key (visible in the extension's source — anyone who
--- installs it has it) can read and write every row in every table.
--- This file locks that down to match what the extension actually needs.
+-- Run this whole file in the Supabase SQL Editor. It is idempotent (safe to
+-- re-run) and replaces the previous version.
 --
--- Assumed schema (adjust column names if yours differ):
+-- Schema assumed (same as README):
 --   sessions(code text primary key, admin_email text, created_at timestamptz default now())
---   session_members(id ..., session_code text, user_email text, joined_at timestamptz default now())
---   violations(id ..., session_code text, user_email text, violation_type text, details jsonb, created_at timestamptz default now())
+--   session_members(id uuid pk default gen_random_uuid(), session_code text references sessions(code), user_email text, joined_at timestamptz default now())
+--   violations(id uuid pk default gen_random_uuid(), session_code text references sessions(code), user_email text, violation_type text, details jsonb, created_at timestamptz default now())
+--
+-- What changed vs. the old file:
+--   * `admins` allow-list: only listed emails can create sessions. The "role"
+--     chosen at signup lives in user-editable metadata and is NOT trusted.
+--   * Sessions are only visible to their organizer (the old "select using
+--     (true)" let any signed-in user enumerate every session code = every
+--     join secret).
+--   * Violations can only be inserted by a MEMBER (or the organizer) of that session.
+--   * Unique (session_code, user_email) on session_members -> idempotent join.
+--   * CHECK constraints on violation_type and details size.
+--   * Index for the dashboard's incremental polling query.
 -- ============================================================
 
+-- ---------- admins allow-list ----------
+create table if not exists admins (email text primary key);
+alter table admins enable row level security;
+
+drop policy if exists "admins_select_self" on admins;
+create policy "admins_select_self"
+on admins for select
+to authenticated
+using (email = auth.jwt() ->> 'email');
+
+-- No insert/update/delete policies: manage this table yourself in the SQL
+-- Editor, e.g.:
+--   insert into admins (email) values ('you@example.com');   -- use lowercase
+
+-- ---------- constraints / indexes ----------
+-- Remove duplicate memberships (keep one per session+user) before adding the constraint.
+delete from session_members a
+using session_members b
+where a.session_code = b.session_code
+  and a.user_email   = b.user_email
+  and a.id > b.id;
+
+do $$ begin
+  if not exists (select 1 from pg_constraint where conname = 'session_members_unique_member') then
+    alter table session_members
+      add constraint session_members_unique_member unique (session_code, user_email);
+  end if;
+  if not exists (select 1 from pg_constraint where conname = 'violations_type_allowed') then
+    -- NOT VALID: enforced for new rows without failing on any old test rows.
+    alter table violations add constraint violations_type_allowed check (violation_type in (
+      'LOCKDOWN_VIOLATION', 'URL_VIOLATION', 'FACE_NO_FACE_VIOLATION',
+      'FACE_MULTIPLE_VIOLATION', 'GAZE_VIOLATION', 'CAMERA_LOST', 'WEBCAM_CLOSED'
+    )) not valid;
+  end if;
+  if not exists (select 1 from pg_constraint where conname = 'violations_details_small') then
+    alter table violations add constraint violations_details_small
+      check (details is null or pg_column_size(details) < 4096) not valid;
+  end if;
+end $$;
+
+create index if not exists violations_session_created_idx
+  on violations (session_code, created_at, id);
+
+-- ---------- RLS on ----------
 alter table sessions enable row level security;
 alter table session_members enable row level security;
 alter table violations enable row level security;
 
 -- ---------- sessions ----------
+drop policy if exists "sessions_select_authenticated" on sessions;
+drop policy if exists "sessions_select_own" on sessions;
+drop policy if exists "sessions_insert_own" on sessions;
+drop policy if exists "sessions_insert_own_admin" on sessions;
+drop policy if exists "sessions_update_own" on sessions;
+drop policy if exists "sessions_delete_own" on sessions;
 
--- Anyone signed in can look up a session by code (needed so a participant
--- can validate a code before joining). This only exposes code + admin
--- email, not violation data, so it's low-risk.
-create policy "sessions_select_authenticated"
+-- Participants never need to read `sessions`: joining validates the code via
+-- the foreign key, which is checked by the database, not by RLS.
+create policy "sessions_select_own"
 on sessions for select
 to authenticated
-using (true);
+using (admin_email = auth.jwt() ->> 'email');
 
--- Only the creator can create a session under their own email — stops
--- someone from creating a session and impersonating a different admin.
-create policy "sessions_insert_own"
+create policy "sessions_insert_own_admin"
 on sessions for insert
 to authenticated
-with check (admin_email = auth.jwt() ->> 'email');
+with check (
+  admin_email = auth.jwt() ->> 'email'
+  and exists (select 1 from admins ad where ad.email = auth.jwt() ->> 'email')
+);
 
--- Only the admin who owns a session can modify or delete it.
 create policy "sessions_update_own"
 on sessions for update
 to authenticated
@@ -45,18 +102,15 @@ on sessions for delete
 to authenticated
 using (admin_email = auth.jwt() ->> 'email');
 
-
 -- ---------- session_members ----------
+drop policy if exists "session_members_insert_self" on session_members;
+drop policy if exists "session_members_select_self_or_admin" on session_members;
 
--- A participant can only ever join a session AS THEMSELVES — stops
--- someone from adding arbitrary emails to a session's member list.
 create policy "session_members_insert_self"
 on session_members for insert
 to authenticated
 with check (user_email = auth.jwt() ->> 'email');
 
--- A participant can see their own membership row; the admin of the
--- session can see the full member list for their own session.
 create policy "session_members_select_self_or_admin"
 on session_members for select
 to authenticated
@@ -69,22 +123,31 @@ using (
   )
 );
 
-
 -- ---------- violations ----------
+drop policy if exists "violations_insert_self" on violations;
+drop policy if exists "violations_insert_self_member" on violations;
+drop policy if exists "violations_select_self_or_admin" on violations;
 
--- The extension always reports violations as the signed-in participant —
--- this stops anyone from writing fake violations under someone else's
--- email.
-create policy "violations_insert_self"
+-- Insert only as yourself AND only into a session you belong to (or organize).
+create policy "violations_insert_self_member"
 on violations for insert
 to authenticated
-with check (user_email = auth.jwt() ->> 'email');
+with check (
+  user_email = auth.jwt() ->> 'email'
+  and (
+    exists (
+      select 1 from session_members m
+      where m.session_code = violations.session_code
+        and m.user_email = auth.jwt() ->> 'email'
+    )
+    or exists (
+      select 1 from sessions s
+      where s.code = violations.session_code
+        and s.admin_email = auth.jwt() ->> 'email'
+    )
+  )
+);
 
--- A participant can see their own violation history; the admin of the
--- session can see all violations reported for their own session (this is
--- what the organizer dashboard needs — dashboard.js now reads with the
--- signed-in admin's token instead of the bare anon key, which is required
--- for this policy to actually apply to it).
 create policy "violations_select_self_or_admin"
 on violations for select
 to authenticated
@@ -97,19 +160,10 @@ using (
   )
 );
 
--- No update/delete policies on violations for anyone — violation records
--- should be immutable once written (an organizer shouldn't be able to
--- edit evidence, and a participant definitely shouldn't).
-
+-- No update/delete policies on violations: records are immutable evidence.
 
 -- ============================================================
--- After running this, test with:
---   1. Sign in as a participant, join a session, trigger a violation
---      (e.g. exit fullscreen) — confirm it still gets written.
---   2. Sign in as the admin who created that session, open the
---      dashboard, load the session code — confirm violations still show.
---   3. Sign in as a DIFFERENT admin (or a participant not in the
---      session) and try loading that same session code in the dashboard
---      — confirm it now returns nothing / access denied instead of
---      leaking the first admin's data.
+-- Verify: run `node scripts/simulate_participants.js ...` (see TESTING.md).
+-- It now includes negative tests (outsider insert, impersonation, cross-tenant
+-- reads, update/delete attempts, bad violation_type) and exits non-zero on failure.
 -- ============================================================

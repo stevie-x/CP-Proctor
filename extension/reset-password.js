@@ -1,5 +1,6 @@
-const SUPABASE_URL = "https://hldwnmuptiidijgmuufb.supabase.co";
-const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImhsZHdubXVwdGlpZGlqZ211dWZiIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODE3NjEyMzYsImV4cCI6MjA5NzMzNzIzNn0.WuMr_ebkW950OaF8-k25BdlM1F4KRpFvxBMC9wwuC6o";
+// CP Proctor — password reset landing page. Config comes from supabase.js.
+
+const MIN_PASSWORD_LENGTH = 8;
 
 function showStatus(msg, type) {
   const el = document.getElementById('status');
@@ -19,6 +20,9 @@ function parseHashParams() {
 }
 
 const { accessToken, type } = parseHashParams();
+
+// The token is in memory now; don't leave it in the address bar / history.
+if (accessToken) history.replaceState(null, '', window.location.pathname);
 
 if (!accessToken || type !== 'recovery') {
   document.getElementById('formPanel').style.display = 'none';
@@ -40,8 +44,8 @@ if (!accessToken || type !== 'recovery') {
   document.getElementById('resetBtn').addEventListener('click', async () => {
     const newPassword = newPasswordInput.value;
 
-    if (newPassword.length < 6) {
-      showStatus("Password must be at least 6 characters.", "error");
+    if (newPassword.length < MIN_PASSWORD_LENGTH) {
+      showStatus(`Password must be at least ${MIN_PASSWORD_LENGTH} characters.`, "error");
       return;
     }
     if (!passwordsMatch()) {
@@ -70,7 +74,8 @@ if (!accessToken || type !== 'recovery') {
         showStatus(data.error_description || data.msg || "Could not update password.", "error");
       }
     } catch (err) {
-      showStatus("Could not reach the server — check your connection.", "error");
+      console.error("[CP Proctor] request failed:", err);
+    showStatus("Request failed: " + ((err && err.message) ? err.message : err), "error");
     }
   });
 }

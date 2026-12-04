@@ -1,36 +1,24 @@
-const SUPABASE_URL = "https://hldwnmuptiidijgmuufb.supabase.co";
-const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImhsZHdubXVwdGlpZGlqZ211dWZiIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODE3NjEyMzYsImV4cCI6MjA5NzMzNzIzNn0.WuMr_ebkW950OaF8-k25BdlM1F4KRpFvxBMC9wwuC6o";
+// CP Proctor — popup. Shared helpers/config come from supabase.js.
 
-function generateCode() {
-  return Math.random().toString(36).substring(2, 8).toUpperCase();
-}
-
-async function getCurrentUser() {
-  return new Promise(resolve => {
-    chrome.storage.local.get(["user"], (result) => resolve(result.user));
-  });
-}
+const $ = (id) => document.getElementById(id);
+const show = (id, display = "block") => { $(id).style.display = display; };
+const hide = (id) => { $(id).style.display = "none"; };
+const setJoinStatus = (msg) => { $("joinStatus").textContent = msg; };
 
 async function getActiveSession() {
-  return new Promise(resolve => {
-    chrome.storage.local.get(["activeSession"], (result) => resolve(result.activeSession));
-  });
-}
-
-function show(id, display = "block") {
-  document.getElementById(id).style.display = display;
-}
-function hide(id) {
-  document.getElementById(id).style.display = "none";
+  const { activeSession } = await chrome.storage.local.get("activeSession");
+  return activeSession;
 }
 
 async function refreshUI() {
-  const user = await getCurrentUser();
+  const user = await getStoredUser();
   const activeSession = await getActiveSession();
 
   hide("signedOutState");
   hide("noSessionState");
   hide("activeSessionState");
+  hide("adminControls");
+  hide("userControls");
 
   if (!user) {
     hide("userBar");
@@ -39,126 +27,155 @@ async function refreshUI() {
   }
 
   show("userBar", "flex");
-  document.getElementById("userEmail").textContent = `${user.email} (${user.role || "user"})`;
+  $("userEmail").textContent = `${user.email} (${user.role || "user"})`;
 
   if (activeSession) {
     show("activeSessionState");
-    document.getElementById("activeSessionCode").textContent = activeSession;
+    $("activeSessionCode").textContent = activeSession;
   } else {
     show("noSessionState");
-    if (user.role === "admin") {
-      show("adminControls");
-    } else {
-      show("userControls");
-    }
+    // NOTE: role comes from user-editable signup metadata, so it only decides
+    // which buttons to SHOW. Real authorization is the `admins` table + RLS.
+    show(user.role === "admin" ? "adminControls" : "userControls");
   }
 }
 
-document.getElementById("openLoginBtn")?.addEventListener("click", () => {
+$("openLoginBtn")?.addEventListener("click", () => {
   chrome.tabs.create({ url: chrome.runtime.getURL("login.html") });
 });
 
-document.getElementById("signOutBtn")?.addEventListener("click", async () => {
-  await chrome.storage.local.remove(["user", "activeSession", "contestActive", "contestOrigin", "kicked"]);
+$("signOutBtn")?.addEventListener("click", async () => {
+  chrome.runtime.sendMessage({ type: "LEAVE_SESSION" }); // clears session state + closes webcam tab
+  await chrome.storage.local.remove(["user"]);
   refreshUI();
 });
 
-document.getElementById("leaveSessionBtn")?.addEventListener("click", async () => {
+$("leaveSessionBtn")?.addEventListener("click", async () => {
   chrome.runtime.sendMessage({ type: "LEAVE_SESSION" });
-  await chrome.storage.local.remove(["activeSession", "contestActive", "contestOrigin", "kicked"]);
+  await chrome.storage.local.remove(["activeSession", "contestActive", "contestOrigin", "kicked", "violationCount", "webcamTabId"]);
   refreshUI();
 });
 
-document.getElementById("createSessionBtn")?.addEventListener("click", async () => {
-  const user = await getCurrentUser();
-  const code = generateCode();
+$("createSessionBtn")?.addEventListener("click", async () => {
+  const user = await getStoredUser();
+  if (!user) { setJoinStatus("Sign in first."); return; }
 
   try {
-    const response = await fetch(`${SUPABASE_URL}/rest/v1/sessions`, {
-      method: "POST",
-      headers: {
-        "apikey": SUPABASE_ANON_KEY,
-        "Authorization": `Bearer ${user.token}`,
-        "Content-Type": "application/json",
-        "Prefer": "return=representation"
-      },
-      body: JSON.stringify({ code, admin_email: user.email })
-    });
+    // Random codes can (rarely) collide with an existing primary key → 409. Retry.
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const code = generateSessionCode();
+      const res = await authedFetch("sessions", {
+        method: "POST",
+        headers: { Prefer: "return=minimal" },
+        body: JSON.stringify({ code, admin_email: user.email })
+      });
 
-    if (!response.ok) throw new Error("Failed to create session");
-
-    chrome.storage.local.set({ activeSession: code });
-    refreshUI();
+      if (res.ok) {
+        await chrome.storage.local.set({ activeSession: code, violationCount: 0, kicked: false });
+        refreshUI();
+        return;
+      }
+      if (res.status === 409) continue; // code collision, try another
+      if (res.status === 401 || res.status === 403) {
+        setJoinStatus("Your account isn't authorized to create sessions. Ask the project owner to add your email to the admins table.");
+        return;
+      }
+      break;
+    }
+    setJoinStatus("Could not create session — try again.");
   } catch (err) {
-    document.getElementById("joinStatus").textContent = "Could not create session — check your connection and try again.";
+    setJoinStatus("Could not create session — check your connection and try again.");
   }
 });
 
-document.getElementById("joinSessionBtn")?.addEventListener("click", async () => {
-  const user = await getCurrentUser();
-  const code = document.getElementById("joinCodeInput").value.trim().toUpperCase();
+$("joinSessionBtn")?.addEventListener("click", async () => {
+  const user = await getStoredUser();
+  if (!user) { setJoinStatus("Sign in first."); return; }
 
-  if (!code) {
-    document.getElementById("joinStatus").textContent = "Enter a session code first.";
+  const code = $("joinCodeInput").value.trim().toUpperCase();
+  if (!SESSION_CODE_RE.test(code)) {
+    setJoinStatus("Enter a valid session code first.");
     return;
   }
 
   try {
-    const response = await fetch(`${SUPABASE_URL}/rest/v1/session_members`, {
+    // Idempotent join: rejoining the same session must not create duplicate
+    // membership rows (needs the unique constraint from supabase_rls.sql).
+    const res = await authedFetch("session_members?on_conflict=session_code,user_email", {
       method: "POST",
-      headers: {
-        "apikey": SUPABASE_ANON_KEY,
-        "Authorization": `Bearer ${user.token}`,
-        "Content-Type": "application/json",
-        "Prefer": "return=representation"
-      },
+      headers: { Prefer: "resolution=ignore-duplicates,return=minimal" },
       body: JSON.stringify({ session_code: code, user_email: user.email })
     });
 
-    if (response.ok) {
-      chrome.storage.local.set({ activeSession: code });
-      refreshUI();
-    } else {
-      document.getElementById("joinStatus").textContent = "Failed to join — check the code and try again.";
+    if (!res.ok) {
+      setJoinStatus(res.status === 409 ? "No session with that code." : "Failed to join — check the code and try again.");
+      return;
     }
+
+    // Derive kick state from the SERVER, so leaving and rejoining can't reset
+    // your violation count.
+    let count = 0;
+    const vr = await authedFetch(
+      `violations?session_code=eq.${encodeURIComponent(code)}&user_email=eq.${encodeURIComponent(user.email)}&select=id`
+    );
+    if (vr.ok) {
+      const rows = await vr.json();
+      if (Array.isArray(rows)) count = rows.length;
+    }
+
+    await chrome.storage.local.set({
+      activeSession: code,
+      violationCount: count,
+      kicked: count >= KICK_THRESHOLD,
+      contestActive: false
+    });
+    setJoinStatus(count >= KICK_THRESHOLD ? "Joined, but you were previously removed from this session." : "");
+    refreshUI();
   } catch (err) {
-    document.getElementById("joinStatus").textContent = "Could not reach the server — check your connection.";
+    setJoinStatus("Could not reach the server — check your connection.");
   }
 });
 
 refreshUI();
 
-// ===== Event log (unchanged behavior, just kept separate from session UI) =====
+// ===== Event log =====
 function formatTime(timestamp) {
   return new Date(timestamp).toLocaleTimeString();
 }
 
+// Built with textContent: event.data contains page titles/URLs, which are
+// attacker-controlled. Rendering them via innerHTML was XSS in the extension.
 function renderEvents(events) {
-  const container = document.getElementById("events");
-  container.innerHTML = "";
+  const container = $("events");
+  container.replaceChildren();
 
   if (events.length === 0) {
-    container.innerHTML = "<p>No events yet.</p>";
+    const p = document.createElement("p");
+    p.textContent = "No events yet.";
+    container.appendChild(p);
     return;
   }
 
   [...events].reverse().slice(0, 100).forEach((event) => {
     const div = document.createElement("div");
-    div.className = `event ${event.type}`;
-    div.innerHTML = `
-      <strong>${event.type}</strong>
-      <span class="time"> — ${formatTime(event.timestamp)}</span>
-      <div>${JSON.stringify(event.data)}</div>
-    `;
+    div.className = `event ${safeClass(event.type)}`;
+
+    const strong = document.createElement("strong");
+    strong.textContent = event.type;
+    const time = document.createElement("span");
+    time.className = "time";
+    time.textContent = ` — ${formatTime(event.timestamp)}`;
+    const data = document.createElement("div");
+    data.textContent = JSON.stringify(event.data);
+
+    div.append(strong, time, data);
     container.appendChild(div);
   });
 }
 
-chrome.storage.local.get(["events"], (result) => {
-  renderEvents(result.events || []);
-});
+chrome.storage.local.get(["events"], (result) => renderEvents(result.events || []));
 
-document.getElementById("clear").addEventListener("click", () => {
+$("clear").addEventListener("click", () => {
   chrome.storage.local.set({ events: [] });
   renderEvents([]);
 });

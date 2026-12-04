@@ -1,5 +1,6 @@
-const SUPABASE_URL = "https://hldwnmuptiidijgmuufb.supabase.co";
-const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImhsZHdubXVwdGlpZGlqZ211dWZiIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODE3NjEyMzYsImV4cCI6MjA5NzMzNzIzNn0.WuMr_ebkW950OaF8-k25BdlM1F4KRpFvxBMC9wwuC6o";
+// CP Proctor — login / signup / forgot password. Config comes from supabase.js.
+
+const MIN_PASSWORD_LENGTH = 8;
 
 function showStatus(msg, type) {
   const el = document.getElementById('status');
@@ -8,8 +9,7 @@ function showStatus(msg, type) {
 }
 
 // Confirm-password field is only strictly required for sign up, but we
-// show it up front so people don't get surprised by a field appearing
-// after they've already typed a password once.
+// show it up front so people don't get surprised by a field appearing later.
 const confirmInput = document.getElementById('confirmPassword');
 const confirmLabel = document.getElementById('confirmLabel');
 confirmInput.style.display = 'block';
@@ -44,14 +44,20 @@ document.getElementById('loginBtn').addEventListener('click', async () => {
     const data = await response.json();
 
     if (data.access_token) {
-      chrome.storage.local.set({
+      // Don't inherit another account's session/contest/kick state.
+      const { user: previous } = await chrome.storage.local.get("user");
+      if (!previous || previous.email !== email) {
+        await chrome.storage.local.remove([
+          "activeSession", "contestActive", "contestOrigin",
+          "kicked", "violationCount", "webcamTabId", "pendingViolations"
+        ]);
+      }
+      await chrome.storage.local.set({
         user: {
           email,
           token: data.access_token,
-          // Access tokens expire (Supabase default ~1hr). Without storing
-          // this, an expired token means every write silently fails
-          // (PGRST303 "JWT expired") until the user manually signs in
-          // again — which is exactly the bug that was happening.
+          // Access tokens expire (~1h). The refresh token lets authedFetch()
+          // renew silently instead of every write failing with "JWT expired".
           refreshToken: data.refresh_token,
           role: data.user?.user_metadata?.role
         }
@@ -61,7 +67,8 @@ document.getElementById('loginBtn').addEventListener('click', async () => {
       showStatus(data.error_description || data.msg || "Login failed", "error");
     }
   } catch (err) {
-    showStatus("Could not reach the server — check your connection.", "error");
+    console.error("[CP Proctor] request failed:", err);
+    showStatus("Request failed: " + ((err && err.message) ? err.message : err), "error");
   }
 });
 
@@ -74,8 +81,8 @@ document.getElementById('signupBtn').addEventListener('click', async () => {
     showStatus("Enter your email and password.", "error");
     return;
   }
-  if (password.length < 6) {
-    showStatus("Password must be at least 6 characters.", "error");
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    showStatus(`Password must be at least ${MIN_PASSWORD_LENGTH} characters.`, "error");
     return;
   }
   if (!passwordsMatch()) {
@@ -100,7 +107,8 @@ document.getElementById('signupBtn').addEventListener('click', async () => {
       showStatus(data.error_description || data.msg || "Signup failed", "error");
     }
   } catch (err) {
-    showStatus("Could not reach the server — check your connection.", "error");
+    console.error("[CP Proctor] request failed:", err);
+    showStatus("Request failed: " + ((err && err.message) ? err.message : err), "error");
   }
 });
 
@@ -125,11 +133,9 @@ document.getElementById('sendResetBtn').addEventListener('click', async () => {
     return;
   }
 
-  // The reset-password.html page (bundled in this extension) is where
-  // Supabase will redirect the user after they click the emailed link.
-  // NOTE: this exact URL must be added to Supabase's Auth > URL
-  // Configuration > Redirect URLs allow-list, or Supabase will reject the
-  // redirect and the link in the email won't work. See README.md.
+  // reset-password.html is where Supabase redirects after the emailed link is
+  // clicked. This exact URL must be in Supabase's Auth > URL Configuration >
+  // Redirect URLs allow-list. See README.md.
   const redirectTo = chrome.runtime.getURL('reset-password.html');
 
   try {
@@ -146,6 +152,7 @@ document.getElementById('sendResetBtn').addEventListener('click', async () => {
       showStatus(data.error_description || data.msg || "Could not send reset email.", "error");
     }
   } catch (err) {
-    showStatus("Could not reach the server — check your connection.", "error");
+    console.error("[CP Proctor] request failed:", err);
+    showStatus("Request failed: " + ((err && err.message) ? err.message : err), "error");
   }
 });
