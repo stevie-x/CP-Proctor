@@ -1,45 +1,48 @@
-# Multi-user testing checklist
+# Testing
 
-I can't run a live 5-participant test from here — there's no browser, no webcams, and no real Chrome profiles in this environment. What I *can* do is give you a checklist that actually exercises the parts of the system that break under concurrency, plus a script (`scripts/simulate_participants.js`) that hits the Supabase backend directly to validate the DB/RLS side without needing 5 physical machines.
+## 0. Unit/logic tests (no browser or Supabase needed)
 
-## Manual test (do this yourself, ~20 min)
+```bash
+npm install && npm test
+```
 
-You need 5 separate Chrome **profiles** (not just tabs — `chrome.storage.local` and cookies are per-profile, so tabs in the same profile will collide). Chrome menu → profile icon → Add.
+Covers: single-flight token refresh + retry on 401; violation gating (nothing counts outside a contest), spoofed-message rejection, persisted counter, kick at 3 and no restart; webcam-tab-closed and URL-violation dedupe; offline retry queue; dashboard incremental polling, dedupe, new-row highlight, latency sampling; XSS payloads rendered inert in dashboard and popup; detection loop (one detector pass per tick, streak/cooldown, obscured-camera path, survives errors, `CAMERA_LOST`); content-script gating and privacy (key values never sent). These run against stubbed browser/Supabase APIs — they do **not** replace the manual checklist below.
 
-1. **Setup**
-   - Profile A: sign up as `admin@test.com`, role Admin.
-   - Profiles B–F: sign up as `p1@test.com` … `p5@test.com`, role Participant.
-   - Load the unpacked extension in all 6 profiles.
+## 1. Automated backend check (RLS + concurrency)
 
-2. **Session creation**
-   - Profile A: Create Session, note the code.
-   - Profiles B–F: join with that code, roughly at the same time (within a few seconds of each other) — this is the concurrency case worth watching for errors.
-   - Expected: all 5 joins succeed, no duplicate-key or 409 errors in each profile's popup.
-
-3. **Simultaneous violations**
-   - In profiles B–F, open the same contest URL, click Start Contest, and within the same ~10 second window: exit fullscreen (all 5 at once), navigate away from the contest tab (all 5 at once).
-   - Expected: 10 violations total appear in Profile A's dashboard (2 per participant), each correctly attributed to the right `user_email`.
-
-4. **Dashboard correctness under load**
-   - While B–F are still triggering webcam violations (no face / gaze), watch Profile A's dashboard auto-refresh.
-   - Expected: participant count = 5, total violations grows monotonically, high-risk count updates once any participant crosses 3 violations, no violations attributed to the wrong user, no duplicate rows.
-
-5. **Kick behavior**
-   - Let one participant (say p3) rack up 3+ violations.
-   - Expected: p3's tab shows the "removed from contest" screen; p1/p2/p4/p5 are unaffected.
-
-Record what you actually see (screenshots, timestamps, any errors in each profile's console) — that's your real multi-user evidence, more credible than a claim without it.
-
-## Automated backend check (validates RLS + concurrency without 5 browsers)
-
-`scripts/simulate_participants.js` uses `fetch` against the same Supabase REST endpoints the extension uses, so it validates the actual RLS policies and constraint behavior under concurrent writes — the part most likely to silently break under load. It does **not** exercise face detection, the UI, or fullscreen — that still needs the manual test above.
+Requires `supabase_rls.sql` to be applied and your organizer email to be in the `admins` table.
 
 ```bash
 node scripts/simulate_participants.js \
   --url https://YOUR_PROJECT.supabase.co \
   --anon-key YOUR_ANON_KEY \
-  --admin-email admin@test.com --admin-password ... \
-  --participants 5
+  --admin-email admin@test.com --admin-password '...' \
+  --admin2-email other-admin@test.com --admin2-password '...' \
+  --participants 5 --violations-per-participant 2
 ```
 
-It will: sign in the admin, create a session, sign in (or sign up) N participant accounts, join them all concurrently, fire concurrent violations from each, then read back the violations as the admin and print whether the count matches `N participants × violations per participant`, flagging any mismatches, duplicate IDs, or requests that failed under concurrency.
+(`--admin2-*` is optional; it enables the cross-organizer tests. Add that second email to `admins` too if you want it to be a realistic organizer.)
+
+It checks: concurrent joins, idempotent re-join, concurrent violation writes (count, unique IDs, attribution), and negative tests — non-member insert, impersonation, invalid type, oversized payload, participant/organizer UPDATE/DELETE, participant sees only own rows, outsider and other-organizer read nothing, non-admin can't create sessions. It prints write throughput and p50/p95/max latency and exits non-zero on any failure.
+
+Scale it to get meaningful numbers, e.g. `--participants 50 --violations-per-participant 20`, and record the output.
+
+It does **not** exercise face detection, fullscreen, or UI — use the manual checklist.
+
+## 2. Manual multi-user checklist (~20 min)
+
+Use separate Chrome **profiles** (not tabs): `chrome.storage.local` is per-profile.
+
+1. **Setup:** Profile A = organizer (email in `admins`); Profiles B–F = participants. Load the unpacked extension in each.
+2. **Join:** A creates a session; B–F join within a few seconds. Expect 5 successes, no errors.
+3. **Simultaneous violations:** B–F start the contest and, within ~10 s, all exit fullscreen and all navigate away. Expect 10 violations on A's dashboard, correctly attributed, and a Participants card of 5.
+4. **Dashboard correctness:** while B–F trigger webcam violations, watch A's dashboard: participants = 5, total grows monotonically, new rows highlight, high-risk count updates at 3+.
+5. **Kick:** push p3 past 3 violations. Expect p3's tab to show the removed screen; others unaffected. Then have p3 **leave and rejoin**: the Start button must stay hidden (kick state is re-derived from the server).
+6. **Fixed-bug regressions:**
+   - Exit fullscreen of a YouTube video while *in a session but not in a contest* → no violation.
+   - Close the webcam monitor tab mid-contest → `WEBCAM_CLOSED` appears on the dashboard.
+   - Cover the camera lens for ~20 s → a `FACE_NO_FACE_VIOLATION` with "Camera obscured".
+   - Unplug the camera → `CAMERA_LOST`.
+   - Go offline, trigger a violation, go online → it appears within ~30 s (retry queue).
+   - Page title `<img src=x onerror=alert(1)>` on a visited tab → no script runs in the popup event log or dashboard.
+7. **Record** screenshots/timestamps/console errors — that's your real evidence.

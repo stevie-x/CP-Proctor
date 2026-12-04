@@ -1,8 +1,8 @@
 # CP Proctor
 
-A lightweight, browser-only proctoring system for competitive programming contests. No native agent, no OS-level hooks — everything runs inside a Chrome extension using in-browser ML (face-api.js) and standard browser APIs (Fullscreen API, tab/URL events, webcam).
+A lightweight, browser-only proctoring system for competitive programming contests. No native agent, no OS-level hooks: everything runs inside a Chrome extension using in-browser ML (face-api.js / TensorFlow.js) and standard browser APIs (Fullscreen API, tab/URL events, webcam).
 
-Built for [HackerRank](https://hackerrank.com)-style contest pages, but works on any page since URL enforcement is scoped to whatever page the contest was started from.
+Works on any contest page: URL enforcement is scoped to the origin the contest was started from.
 
 ## Architecture
 
@@ -10,102 +10,95 @@ Built for [HackerRank](https://hackerrank.com)-style contest pages, but works on
 ┌─────────────────────────────────────────────────────────────┐
 │                     Chrome Extension (MV3)                    │
 │                                                                 │
-│  content.js  ──────────┐                                       │
-│  (runs on every page)  │  tab switches, URL changes,            │
-│                         │  fullscreen exits, keystrokes,        │
-│                         │  paste events                         │
+│  content.js (every page; monitors ONLY during a contest)       │
+│     fullscreen exits, paste, key-timing batches, start button  │
+│                         │ messages                              │
 │                         ▼                                       │
 │                  background.js (service worker)                │
-│                   - logs all events locally                    │
-│                   - applies violation rules                    │
-│                   - reports violations to Supabase              │
-│                   - kicks user after N violations               │
+│                   - gates everything on contestActive          │
+│                   - persisted violation counter + kick         │
+│                   - serialized delivery, offline retry queue   │
+│                   - tab/URL + webcam-tab-closed enforcement    │
 │                         ▲                                       │
 │  webcam.html/js ────────┘  face presence, multiple faces,       │
-│  (face-api.js, on-device,     gaze/head-turn, lighting check    │
-│   no cloud calls)                                                │
+│  (face-api.js, on-device)  gaze/head-turn, lighting, camera     │
+│                            lost; one detector pass per tick     │
 │                                                                 │
-│  popup.html/js — session join/create, live event log            │
-│  login.html/js — Supabase auth (sign up / in / password reset)  │
-│  dashboard.html/js — organizer view of violations for a session │
+│  supabase.js — shared config + authedFetch (token refresh)      │
+│  popup / login / reset-password / dashboard                     │
 └──────────────────────────┬──────────────────────────────────────┘
                             │ REST (PostgREST) + Auth
                             ▼
-                    Supabase (Postgres + Auth)
-                    sessions / session_members / violations
+                    Supabase (Postgres + Auth + RLS)
+            sessions / session_members / violations / admins
 ```
-
-**Why no C++ agent / OS-level component:** an earlier design used a local C++ agent (OpenCV, OS-level app enforcement) but was scoped back to a browser-only design — see "Design decisions" below. Everything now runs inside the extension: fullscreen lockdown replaces OS-level window enforcement, and face-api.js (a WASM/JS port of a lightweight CNN) replaces the native OpenCV pipeline.
 
 ## Features
 
-- **Fullscreen lockdown** — contest starts in fullscreen; exiting it is logged and blocks progress until re-entry.
-- **URL enforcement** — navigating away from the contest page's origin during an active contest is flagged.
-- **Face presence detection** — flags sustained absence from camera (TinyFaceDetector, on-device).
-- **Multiple face detection** — flags when more than one person is in frame.
-- **Gaze / head-turn detection** — flags sustained head turns toward a second screen or phone, using 68-point facial landmarks (a head-pose proxy, not true iris tracking — see comments in `webcam.js` for the exact heuristic and its limits).
-- **Pre-contest lighting calibration** — checks lighting is good enough *before* the contest starts, and suppresses face-detection violations if lighting degrades mid-contest instead of penalizing the user for something outside their control.
-- **Session system** — an organizer creates a session and gets a shareable code; participants join with that code; all violations are scoped to that session.
-- **Organizer dashboard** — live violation feed per session, with auto-refresh and summary stats (participant count, total violations, high-risk users, average flag-delivery latency).
-- **Codeforces risk scoring** — cross-references behavioral events against a user's accepted submission timestamps to flag suspicious windows.
+- **Fullscreen lockdown**: exiting fullscreen during a contest is a violation and blocks the page until re-entry. Fullscreen exits outside a contest (e.g. a video) are ignored.
+- **URL enforcement**: leaving the contest origin is flagged (deduplicated across the tab-activated/updated events).
+- **Face presence / multiple faces / head-turn detection**: on-device TinyFaceDetector + 68-point tiny landmarks, one detector pass per 1 s tick, with streak thresholds and per-type cooldowns.
+- **Lighting-aware**: lighting is calibrated before the contest; poor lighting suppresses "no face" flags, but *sustained* unusable light (~15 s, e.g. a covered lens) is reported as an obscured camera.
+- **Camera / monitor-tab integrity**: closing the webcam tab, unplugging the camera, or repeated detector failure is reported (`WEBCAM_CLOSED`, `CAMERA_LOST`) instead of silently disabling monitoring.
+- **Sessions**: an organizer creates a session (random 6-char code); participants join with it (idempotently).
+- **Reliable reporting**: token refresh on 401, an offline retry queue (retried every 30 s), and a violation counter that survives service-worker restarts. Kick state is re-derived from the server on join, so leaving and rejoining doesn't reset it.
+- **Organizer dashboard**: incremental polling (only new rows), participant count from session *members*, high-risk count, and measured flag-delivery latency.
+- **Privacy**: nothing is collected outside an active contest; key *values* are never captured (only counts and timing, batched).
 
 ## Install
 
 1. Clone or download this repo.
-2. Go to `chrome://extensions`, enable **Developer mode** (top right).
-3. Click **Load unpacked**, select the `extension/` folder.
-4. Set up your own Supabase project (see below) — the included keys are for development only.
+2. `chrome://extensions` → enable **Developer mode** → **Load unpacked** → select the `extension/` folder.
+3. Set up your own Supabase project (below).
 
 ### Supabase setup
 
 1. Create a project at [supabase.com](https://supabase.com).
-2. Create three tables (see `supabase_rls.sql` header comment for exact column expectations):
+2. Create three tables:
    - `sessions(code text primary key, admin_email text, created_at timestamptz default now())`
    - `session_members(id uuid primary key default gen_random_uuid(), session_code text references sessions(code), user_email text, joined_at timestamptz default now())`
    - `violations(id uuid primary key default gen_random_uuid(), session_code text references sessions(code), user_email text, violation_type text, details jsonb, created_at timestamptz default now())`
-3. Run `supabase_rls.sql` in the SQL Editor to lock down row-level security — **do this before sharing the extension with anyone**, otherwise your anon key (which ships inside the extension source) grants full read/write to every row in every table.
-4. In **Authentication > URL Configuration**, add `chrome-extension://<your-extension-id>/reset-password.html` to the Redirect URLs allow-list, or the "forgot password" email link won't work. You can find your extension ID on `chrome://extensions` after loading it.
-5. Replace `SUPABASE_URL` and `SUPABASE_ANON_KEY` in `supabase.js`, `login.js`, `popup.js`, `background.js`, `dashboard.js`, and `reset-password.js` with your own project's values.
+3. Run **`supabase_rls.sql`** in the SQL Editor (idempotent). It creates the `admins` table, constraints, an index, and all RLS policies. Do this before sharing the extension: the anon key ships inside the extension source.
+4. **Authorize organizers**: only emails in `admins` can create sessions (the "Admin" role picked at signup is user-editable and is *not* trusted):
+   ```sql
+   insert into admins (email) values ('you@example.com');  -- lowercase
+   ```
+5. In **Authentication > URL Configuration**, add `chrome-extension://<your-extension-id>/reset-password.html` to the Redirect URLs allow-list.
+6. Put your project's `SUPABASE_URL` and `SUPABASE_ANON_KEY` in **`extension/supabase.js` only** (it is shared by every page and the service worker).
 
 ## Usage
 
-**As a participant:**
-1. Click the extension icon, sign in (or sign up).
-2. Enter the session code your organizer gave you and click Join.
-3. Go to the contest page, click **Start Contest** — this opens the webcam calibration screen and requests fullscreen.
-4. Fix your lighting until the meter reads "Good," then click **Begin Monitoring**.
+**Participant:** sign in → enter the session code → Join → on the contest page click **Start Contest** → fix lighting until "Good" → **Begin Monitoring**. Keep the webcam tab open.
 
-**As an organizer:**
-1. Sign in with the "Admin / Organizer" role.
-2. Click **Create Session**, share the generated code with participants.
-3. Open `dashboard.html` (or navigate to `chrome-extension://<id>/dashboard.html`), enter the session code, and watch violations come in live (auto-refreshes every few seconds).
+**Organizer:** sign in with an authorized account → Create Session → share the code → open `dashboard.html` and load the code.
 
 ## Known limitations
 
-- **Gaze detection is a head-pose proxy, not iris tracking.** The tiny 68-point landmark model doesn't resolve pupil position, so it can't distinguish "eyes flicked to the corner" from "still looking at the screen." It reliably catches sustained head turns (looking at a phone/second monitor), which is the more common real-world signal anyway.
-- **Lighting calibration is a simple average-luminance check**, not a full exposure/contrast analysis. It catches "too dark to see a face" and "blown out by a window behind you," not more subtle issues.
-- **Dashboard auto-refresh is polling, not push.** True real-time (Supabase Realtime / websockets) would cut latency further; polling was chosen to avoid pulling in the full supabase-js client for one feature. See "Performance" below for what this costs in practice.
-- **Paste detection is Chrome-only** and won't catch OS-level clipboard use outside the browser — this was a known tradeoff when the project moved away from the native agent.
+- **The extension is a sensor, not an authority.** A determined user can disable or modify their own browser extension; the kick screen is enforced client-side. The server only stores violations (and re-derives the kick count when someone rejoins). Real enforcement would need server-side review of the violation log.
+- **Gaze detection is a head-pose proxy, not iris tracking**, with thresholds tuned on a small sample. No precision/recall has been measured.
+- **Lighting calibration is an average-luminance check.**
+- **Polling, not push.** The dashboard fetches only new rows each interval, but latency is still bounded by the poll interval. Supabase Realtime would remove that.
+- **Paste detection is Chrome-only** and can't see OS-level clipboard use outside the browser.
+- **Session codes are 6 random characters** (~1 billion combinations); joining is rate-limited by Supabase, not by this project.
 
 ## Performance
 
-The extension now includes built-in instrumentation rather than fabricated numbers — you'll see real, live measurements when you run it:
+Measurements are built in; no numbers are written here in advance.
 
-- **Detection loop cost:** `webcam.html`'s monitor screen shows a live `detect loop: Xms (avg Yms over N frames)` readout — this is the actual per-frame cost of face detection + landmark extraction + lighting sampling on your machine. This is the best available proxy for CPU cost without a dedicated profiler; pair it with Chrome's Task Manager (`Shift+Esc`) filtered to the extension's processes for an actual CPU% reading.
-- **Flag delivery latency:** the dashboard's "Avg. flag delivery latency" card measures real wall-clock time between a violation's `created_at` in the database and the moment your dashboard's poll first observed it — a genuine (if polling-bounded) measurement of violation → dashboard visibility time, averaged over the last 50 violations seen in the current dashboard session.
+- **Detection loop cost**: the monitor screen shows `detect loop: Xms (avg, p95, max over N frames)`. Click **Export frame timings (CSV)** to dump the per-frame times (up to the last 3,600 frames) for your own p50/p95 analysis. Pair with Chrome Task Manager (`Shift+Esc`) for CPU%.
+- **Flag delivery latency**: the dashboard card averages (poll time − `created_at`) over the last 50 violations discovered *after* the initial load (backfilled history is excluded). It's bounded by your poll interval and affected by clock skew between your machine and the database.
+- **Backend concurrency**: `scripts/simulate_participants.js` prints write throughput and p50/p95/max latency.
 
-Numbers will vary by machine, lighting, and poll interval — run it yourself and record what you see rather than trusting any number written here in advance.
+## Testing
 
-## Multi-user testing
-
-See `TESTING.md` for a manual multi-browser-profile testing checklist, and `scripts/simulate_participants.js` for a script that hits the Supabase REST API directly to simulate several participants joining a session and reporting violations concurrently (useful for checking the dashboard aggregates correctly and RLS policies don't fall over under concurrent writes — it does not exercise the actual face detection or extension UI, only the backend).
+`npm install && npm test` runs 4 automated suites (jsdom + stubbed Chrome/Supabase APIs): token refresh, violation gating/counting/kick/retry queue, dashboard/popup rendering (incl. XSS payloads), webcam detection loop, and content-script behavior. See `TESTING.md` for backend and manual tests. `scripts/simulate_participants.js` runs concurrency checks plus negative security tests (outsider/impersonation inserts, cross-tenant reads, update/delete attempts, invalid types) and exits non-zero on failure.
 
 ## Roadmap / design decisions
 
-- **Week 1–4:** browser extension scaffold, Codeforces API integration, risk scoring, Supabase auth + sessions.
-- **Week 4 pivot:** scope revised to drop the planned C++ local agent and OS-level enforcement entirely, in favor of fullscreen lockdown — this keeps the whole system lightweight (single browser extension, no native install) at the cost of not catching OS-level clipboard/app-switching outside the browser.
-- **Week 5–6:** fullscreen lockdown, organizer dashboard, in-browser webcam face detection via face-api.js (replacing the originally-planned native OpenCV pipeline).
-- **This round:** gaze detection, lighting calibration, URL-violation false-positive fix, RLS, password reset, dashboard auto-refresh, session-flow cleanup.
+- **Week 1–4:** extension scaffold, Supabase auth + sessions.
+- **Week 4 pivot:** dropped the planned C++ local agent / OS-level enforcement for a browser-only design (lightweight, no native install, but can't see outside the browser).
+- **Week 5–6:** fullscreen lockdown, organizer dashboard, in-browser face detection via face-api.js.
+- **Hardening pass:** gaze detection, lighting calibration, origin-based URL check, RLS + admins allow-list, token refresh + retry queue, persisted counters, XSS fixes, incremental dashboard polling, webcam-integrity checks.
 
 ## License
 
