@@ -1,158 +1,234 @@
-const SUPABASE_URL = "https://hldwnmuptiidijgmuufb.supabase.co";
-const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImhsZHdubXVwdGlpZGlqZ211dWZiIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODE3NjEyMzYsImV4cCI6MjA5NzMzNzIzNn0.WuMr_ebkW950OaF8-k25BdlM1F4KRpFvxBMC9wwuC6o";
+// CP Proctor — organizer dashboard. Shared helpers/config come from supabase.js.
+
+const PAGE_SIZE = 1000;          // PostgREST default max rows per request
+const MAX_PAGES = 20;
+const MAX_RENDERED_ROWS = 500;
+const MAX_LATENCY_SAMPLES = 50;
+
+const $ = (id) => document.getElementById(id);
 
 let currentSessionCode = null;
 let refreshTimer = null;
-let knownViolationIds = new Set();
-let currentUser = null;
-
-async function getCurrentUser() {
-  return new Promise(resolve => {
-    chrome.storage.local.get(["user"], (result) => resolve(result.user));
-  });
-}
-
-// For the "latency from violation to dashboard" performance ask: we can't
-// measure true end-to-end latency without a push channel, but we CAN
-// measure delivery latency for anything that arrived in Supabase before
-// this poll — i.e. wall-clock time between when the violation was
-// created (created_at) and the moment THIS dashboard first observed it
-// (now, at poll time). This is a real, honestly-measured upper bound on
-// "how long after a violation happened does the organizer see it",
-// bounded below by your poll interval and network round-trip.
+let loading = false;               // skip a poll if the previous one is still in flight
+let violationsById = new Map();
+let lastCreatedAt = null;          // incremental polling cursor
+let initialLoadDone = false;
 let latencySamples = [];
-const MAX_LATENCY_SAMPLES = 50;
 
-function formatTime(ts) {
-  return new Date(ts).toLocaleTimeString();
+function setStatus(msg) { $("lastUpdated").textContent = msg; }
+// Postgres `timestamp without time zone` columns come back with NO "Z"/offset
+// (e.g. "2026-12-03T18:36:45.123"). JS would parse that as LOCAL time, so in
+// UTC+5:30 every latency looked 5.5h too large. Treat zone-less strings as UTC.
+function parseTs(ts) {
+  if (typeof ts !== "string") return new Date(ts);
+  const hasZone = /(Z|[+-]\d{2}(:?\d{2})?)$/.test(ts);
+  return new Date(hasZone ? ts : ts + "Z");
+}
+function formatTime(ts) { return parseTs(ts).toLocaleTimeString(); }
+
+function stopPolling() {
+  if (refreshTimer) clearInterval(refreshTimer);
+  refreshTimer = null;
 }
 
-function renderSummary(violations) {
+function resetState() {
+  violationsById = new Map();
+  lastCreatedAt = null;
+  initialLoadDone = false;
+  latencySamples = [];
+}
+
+// Fetch every page of a PostgREST query (pathBase must already contain "?").
+async function fetchPaged(pathBase) {
+  const rows = [];
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const res = await authedFetch(`${pathBase}&limit=${PAGE_SIZE}&offset=${page * PAGE_SIZE}`);
+    if (!res.ok) {
+      const err = new Error(`HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+    const batch = await res.json();
+    if (!Array.isArray(batch)) throw new Error("Unexpected response");
+    rows.push(...batch);
+    if (batch.length < PAGE_SIZE) break;
+  }
+  return rows;
+}
+
+// Participants = session MEMBERS (the old code counted only users who already
+// had a violation, so a clean participant was invisible).
+function renderSummary(memberCount) {
   const userCounts = {};
-  violations.forEach(v => {
+  for (const v of violationsById.values()) {
     userCounts[v.user_email] = (userCounts[v.user_email] || 0) + 1;
-  });
-
-  const totalUsers = Object.keys(userCounts).length;
-  const totalViolations = violations.length;
-  const flaggedUsers = Object.values(userCounts).filter(c => c >= 3).length;
-
+  }
+  const flaggedUsers = Object.values(userCounts).filter((c) => c >= KICK_THRESHOLD).length;
   const avgLatency = latencySamples.length
     ? (latencySamples.reduce((a, b) => a + b, 0) / latencySamples.length / 1000).toFixed(1)
     : null;
 
-  document.getElementById("summary").innerHTML = `
-    <div class="card"><div class="num">${totalUsers}</div><div class="label">Participants</div></div>
-    <div class="card"><div class="num">${totalViolations}</div><div class="label">Total Violations</div></div>
-    <div class="card"><div class="num">${flaggedUsers}</div><div class="label">High Risk (3+ violations)</div></div>
+  // Only numbers go through innerHTML here — no user-controlled strings.
+  $("summary").innerHTML = `
+    <div class="card"><div class="num">${memberCount}</div><div class="label">Participants</div></div>
+    <div class="card"><div class="num">${violationsById.size}</div><div class="label">Total Violations</div></div>
+    <div class="card"><div class="num">${flaggedUsers}</div><div class="label">High Risk (${KICK_THRESHOLD}+ violations)</div></div>
     <div class="card"><div class="num">${avgLatency !== null ? avgLatency + "s" : "—"}</div><div class="label">Avg. flag delivery latency (this session)</div></div>
   `;
 }
 
-function renderViolations(violations) {
-  const tbody = document.getElementById("violationsBody");
+// Built with DOM + textContent: user_email and details.* are participant-controlled,
+// so the old innerHTML rendering let a participant inject script into the
+// organizer's dashboard.
+function renderViolations(highlightIds) {
+  const tbody = $("violationsBody");
+  tbody.replaceChildren();
 
-  if (violations.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="4" class="empty">No violations recorded for this session</td></tr>`;
+  if (violationsById.size === 0) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 4;
+    td.className = "empty";
+    td.textContent = "No violations recorded for this session";
+    tr.appendChild(td);
+    tbody.appendChild(tr);
     return;
   }
 
-  tbody.innerHTML = violations
-    .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
-    .map(v => `
-      <tr class="${knownViolationIds.has(v.id) ? '' : 'new-row'}">
-        <td>${v.user_email}</td>
-        <td><span class="badge ${v.violation_type}">${v.violation_type}</span></td>
-        <td>${v.details?.reason || v.details?.url || "-"}</td>
-        <td>${formatTime(v.created_at)}</td>
-      </tr>
-    `).join("");
+  const sorted = [...violationsById.values()]
+    .sort((a, b) => parseTs(b.created_at) - parseTs(a.created_at))
+    .slice(0, MAX_RENDERED_ROWS);
+
+  for (const v of sorted) {
+    const tr = document.createElement("tr");
+    if (highlightIds.has(v.id)) tr.className = "new-row";
+
+    const tdUser = document.createElement("td");
+    tdUser.textContent = v.user_email;
+
+    const tdType = document.createElement("td");
+    const badge = document.createElement("span");
+    badge.className = `badge ${safeClass(v.violation_type)}`;
+    badge.textContent = v.violation_type;
+    tdType.appendChild(badge);
+
+    const tdDetails = document.createElement("td");
+    const d = v.details || {};
+    tdDetails.textContent = d.reason || d.url || "-";
+
+    const tdTime = document.createElement("td");
+    tdTime.textContent = formatTime(v.created_at);
+
+    tr.append(tdUser, tdType, tdDetails, tdTime);
+    tbody.appendChild(tr);
+  }
 }
 
-function trackLatencyForNewViolations(violations) {
-  const now = Date.now();
-  violations.forEach(v => {
-    if (!knownViolationIds.has(v.id)) {
-      const createdAt = new Date(v.created_at).getTime();
-      if (!Number.isNaN(createdAt)) {
-        latencySamples.push(now - createdAt);
-        if (latencySamples.length > MAX_LATENCY_SAMPLES) latencySamples.shift();
-      }
-      knownViolationIds.add(v.id);
-    }
-  });
-}
-
-async function loadSession(code, { silent } = {}) {
-  currentSessionCode = code;
-
-  if (!currentUser) {
-    currentUser = await getCurrentUser();
-  }
-  if (!currentUser) {
-    document.getElementById("lastUpdated").textContent =
-      "Sign in as the organizer via the extension popup first — the dashboard needs your session to read violations.";
-    document.getElementById("violationsBody").innerHTML =
-      `<tr><td colspan="4" class="empty">Not signed in</td></tr>`;
-    return;
-  }
+async function loadSession(code, { silent = false, reset = false } = {}) {
+  if (loading) return;
+  loading = true;
 
   try {
-    const response = await fetch(
-      `${SUPABASE_URL}/rest/v1/violations?session_code=eq.${code}&select=*`,
-      {
-        headers: {
-          "apikey": SUPABASE_ANON_KEY,
-          "Authorization": `Bearer ${currentUser.token}`
-        }
-      }
-    );
-
-    if (response.status === 401 || response.status === 403) {
-      document.getElementById("lastUpdated").textContent =
-        "Access denied — you can only view violations for sessions you created.";
+    const user = await getStoredUser();
+    if (!user) {
+      setStatus("Sign in as the organizer via the extension popup first — the dashboard needs your session to read violations.");
       return;
     }
 
-    const data = await response.json();
-    if (!Array.isArray(data)) throw new Error("Unexpected response");
+    const enc = encodeURIComponent(code);
 
-    trackLatencyForNewViolations(data);
-    renderSummary(data);
-    renderViolations(data);
-    document.getElementById("lastUpdated").textContent =
-      "Last updated " + new Date().toLocaleTimeString() + (silent ? " (auto)" : "");
-  } catch (err) {
-    if (!silent) {
-      document.getElementById("lastUpdated").textContent = "Failed to load — check the session code and your connection.";
+    if (reset) {
+      resetState();
+      // RLS returns [] (not 403) for someone else's session, so check ownership explicitly.
+      const own = await authedFetch(`sessions?code=eq.${enc}&select=code`);
+      if (own.status === 401) {
+        setStatus("Session expired — sign in again from the extension popup.");
+        stopPolling();
+        return;
+      }
+      const ownRows = own.ok ? await own.json() : [];
+      if (!Array.isArray(ownRows) || ownRows.length === 0) {
+        setStatus("No session with that code that you organize.");
+        currentSessionCode = null;
+        stopPolling();
+        renderSummary(0);
+        renderViolations(new Set());
+        return;
+      }
     }
+
+    // Incremental: only rows at/after the cursor (overlap is deduped by id below).
+    const since = lastCreatedAt ? `&created_at=gte.${encodeURIComponent(lastCreatedAt)}` : "";
+    const [fresh, memberRows] = await Promise.all([
+      fetchPaged(`violations?session_code=eq.${enc}&select=*&order=created_at.asc,id.asc${since}`),
+      fetchPaged(`session_members?session_code=eq.${enc}&select=user_email&order=user_email.asc`)
+    ]);
+
+    const now = Date.now();
+    const newIds = new Set();
+    for (const v of fresh) {
+      if (violationsById.has(v.id)) continue;
+      violationsById.set(v.id, v);
+      newIds.add(v.id);
+
+      // Latency only for rows discovered AFTER the initial backfill. Counting the
+      // backfill made the metric "age of old data", not delivery latency.
+      if (initialLoadDone) {
+        const t = parseTs(v.created_at).getTime();
+        if (!Number.isNaN(t)) {
+          latencySamples.push(Math.max(0, now - t));
+          if (latencySamples.length > MAX_LATENCY_SAMPLES) latencySamples.shift();
+        }
+      }
+    }
+    if (fresh.length) lastCreatedAt = fresh[fresh.length - 1].created_at;
+
+    // Highlight genuinely new rows (the old code recorded IDs as "known" BEFORE
+    // rendering, so nothing was ever highlighted).
+    renderSummary(memberRows.length);
+    renderViolations(initialLoadDone ? newIds : new Set());
+    initialLoadDone = true;
+
+    setStatus("Last updated " + new Date().toLocaleTimeString() + (silent ? " (auto)" : ""));
+  } catch (err) {
+    if (err && err.status === 401) {
+      setStatus("Session expired — sign in again from the extension popup.");
+      stopPolling();
+    } else if (err && err.message === "NOT_SIGNED_IN") {
+      setStatus("Sign in as the organizer via the extension popup first.");
+    } else if (!silent) {
+      setStatus("Failed to load — check the session code and your connection.");
+    }
+  } finally {
+    loading = false;
   }
 }
 
 function scheduleAutoRefresh() {
-  if (refreshTimer) clearInterval(refreshTimer);
-  const enabled = document.getElementById("autoRefreshToggle").checked;
-  if (!enabled || !currentSessionCode) return;
+  stopPolling();
+  if (!$("autoRefreshToggle").checked || !currentSessionCode) return;
 
-  const intervalMs = parseInt(document.getElementById("refreshInterval").value, 10);
+  const intervalMs = parseInt($("refreshInterval").value, 10);
   refreshTimer = setInterval(() => {
+    if (document.hidden) return; // don't poll for a tab nobody is looking at
     if (currentSessionCode) loadSession(currentSessionCode, { silent: true });
   }, intervalMs);
 }
 
-document.getElementById("loadBtn").addEventListener("click", () => {
-  const code = document.getElementById("sessionCodeInput").value.trim().toUpperCase();
-  if (code) {
-    knownViolationIds = new Set();
-    latencySamples = [];
-    loadSession(code);
-    scheduleAutoRefresh();
+$("loadBtn").addEventListener("click", async () => {
+  const code = $("sessionCodeInput").value.trim().toUpperCase();
+  if (!SESSION_CODE_RE.test(code)) {
+    setStatus("Enter a valid session code.");
+    return;
   }
+  currentSessionCode = code;
+  await loadSession(code, { reset: true });
+  scheduleAutoRefresh();
 });
 
-document.getElementById("refreshBtn").addEventListener("click", () => {
+$("refreshBtn").addEventListener("click", () => {
   if (currentSessionCode) loadSession(currentSessionCode);
 });
 
-document.getElementById("autoRefreshToggle").addEventListener("change", scheduleAutoRefresh);
-document.getElementById("refreshInterval").addEventListener("change", scheduleAutoRefresh);
+$("autoRefreshToggle").addEventListener("change", scheduleAutoRefresh);
+$("refreshInterval").addEventListener("change", scheduleAutoRefresh);

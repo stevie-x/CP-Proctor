@@ -2,12 +2,9 @@
 // Loads TinyFaceDetector + a tiny 68-point landmark model from files bundled
 // inside the extension (chrome.runtime.getURL, NOT a CDN — CDN fetches are
 // blocked by MV3 CSP), then runs a two-stage flow:
-//   1. Calibration — checks lighting is good enough before the contest
-//      starts, so we don't spend the whole contest false-flagging someone
-//      sitting in a dim room.
+//   1. Calibration — checks lighting is good enough before the contest starts.
 //   2. Monitoring — face presence, multiple faces, and gaze/head-turn
-//      detection, all reported through the same violation pipeline
-//      background.js already uses for URL/fullscreen violations.
+//      detection, reported through the same pipeline as URL/fullscreen violations.
 
 const statusEl = document.getElementById("status");
 const video = document.getElementById("video");
@@ -22,11 +19,9 @@ const perfStatsEl = document.getElementById("perfStats");
 
 // --- Workaround for a face-api.js / TensorFlow.js URL bug ---
 // The library's URL parser only recognizes "http://"/"https://". For
-// "chrome-extension://" it collapses the double slash into one, producing
-// an invalid URL that fetch() rejects with "Failed to fetch". Not used for
-// model loading anymore (we fetch + decode weights manually below), but
-// kept because face-api.js's own internals still call fetch for other
-// bookkeeping in some code paths, so this keeps things safe.
+// "chrome-extension://" it collapses the double slash into one, producing an
+// invalid URL that fetch() rejects. Models are fetched manually below, but
+// face-api's internals still call fetch in some code paths, so keep the shim.
 const nativeFetch = window.fetch.bind(window);
 window.fetch = (url, init) => {
   if (typeof url === "string" && url.startsWith("chrome-extension:/") && !url.startsWith("chrome-extension://")) {
@@ -37,73 +32,115 @@ window.fetch = (url, init) => {
 
 // ===== Tuning constants =====
 const DETECT_INTERVAL_MS = 1000;
-const NO_FACE_STREAK_THRESHOLD = 5;      // ~5s of no face before flagging
-const MULTI_FACE_STREAK_THRESHOLD = 2;   // ~2s of multiple faces
-const GAZE_STREAK_THRESHOLD = 4;         // ~4s of sustained looking-away
-const RE_FLAG_COOLDOWN_MS = 15000;       // don't spam the same violation
+const NO_FACE_STREAK_THRESHOLD = 5;       // ~5s of no face before flagging
+const MULTI_FACE_STREAK_THRESHOLD = 2;    // ~2s of multiple faces
+const GAZE_STREAK_THRESHOLD = 4;          // ~4s of sustained looking-away
+const LIGHT_BAD_STREAK_THRESHOLD = 15;    // ~15s of unusable light => treat as camera obscured
+const RE_FLAG_COOLDOWN_MS = 15000;        // don't spam the same violation
+const MAX_CONSECUTIVE_ERRORS = 5;         // detection failures before reporting CAMERA_LOST
 
-// Lighting thresholds (0-255 average luminance). Anything below MIN is too
-// dark to trust face detection; anything above MAX is blown out (backlit).
+// Lighting thresholds (0-255 average luminance).
 const LIGHT_MIN = 60;
 const LIGHT_MAX = 235;
-const LIGHT_GOOD_MIN = 80;   // calibration screen requires this to enable Start
+const LIGHT_GOOD_MIN = 80;
 const LIGHT_GOOD_MAX = 220;
 
-// Gaze / head-turn thresholds. These use a simple 2D landmark ratio, not
-// true iris tracking (the tiny model doesn't give us pupil position), but
-// it reliably catches sustained head turns toward a second screen or phone.
-// Tuned from real measured values (see console debug logging in
-// estimateGazeAway's caller): resting/forward sits around 0.93-1.16,
-// genuine turns reached 0.68-0.78 one direction and 1.36-1.98 the other.
+// Gaze / head-turn thresholds: a 2D landmark-ratio head-pose proxy, NOT iris
+// tracking. Tuned from the author's own measured values: resting/forward sits
+// around 0.93-1.16, genuine turns reached 0.68-0.78 one way and 1.36-1.98 the
+// other. (Small, single-person sample — see README "Known limitations".)
 const GAZE_HORIZONTAL_RATIO_LOW = 0.80;
 const GAZE_HORIZONTAL_RATIO_HIGH = 1.35;
-const GAZE_VERTICAL_DROP_RATIO = 1.7; // chin-to-eye vs eye-to-brow-proxy
+const GAZE_VERTICAL_DROP_RATIO = 1.7;
 
 let noFaceStreak = 0;
 let multiFaceStreak = 0;
 let gazeAwayStreak = 0;
+let lightBadStreak = 0;
 let noFaceFlaggedAt = 0;
 let multiFaceFlaggedAt = 0;
 let gazeFlaggedAt = 0;
 let currentLightLevel = null;
 let monitoring = false;
+let stopped = false;
+let consecutiveErrors = 0;
+let cameraStream = null;
 
-// Rolling perf stats (for the "performance numbers" ask) — see PERF section.
-const perf = {
-  frameTimes: [],       // ms per detectLoop iteration
-  maxSamples: 60
-};
+// ===== Perf instrumentation =====
+const PERF_WINDOW = 60;        // rolling window shown on screen
+const PERF_EXPORT_MAX = 3600;  // samples kept for CSV export
+const perf = { window: [], all: [] };
 
+function percentile(sortedAsc, p) {
+  if (!sortedAsc.length) return 0;
+  const idx = Math.min(sortedAsc.length - 1, Math.max(0, Math.ceil((p / 100) * sortedAsc.length) - 1));
+  return sortedAsc[idx];
+}
+
+function recordPerf(ms) {
+  perf.window.push(ms);
+  if (perf.window.length > PERF_WINDOW) perf.window.shift();
+  perf.all.push({ t: Date.now(), ms });
+  if (perf.all.length > PERF_EXPORT_MAX) perf.all.shift();
+
+  if (perfStatsEl) {
+    const sorted = [...perf.window].sort((a, b) => a - b);
+    const avg = sorted.reduce((a, b) => a + b, 0) / sorted.length;
+    perfStatsEl.textContent =
+      `detect loop: ${ms.toFixed(0)}ms (avg ${avg.toFixed(0)}, p95 ${percentile(sorted, 95).toFixed(0)}, ` +
+      `max ${sorted[sorted.length - 1].toFixed(0)} over ${sorted.length} frames)`;
+  }
+}
+
+function exportPerfCsv() {
+  const rows = ["frame,timestamp_ms,detect_loop_ms"];
+  perf.all.forEach((s, i) => rows.push(`${i},${s.t},${s.ms.toFixed(2)}`));
+  const blob = new Blob([rows.join("\n")], { type: "text/csv" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `cp-proctor-frame-times-${Date.now()}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+(function addExportButton() {
+  if (!perfStatsEl) return;
+  const b = document.createElement("button");
+  b.textContent = "Export frame timings (CSV)";
+  b.style.cssText = "margin-top:6px;font-size:11px;padding:4px 8px;cursor:pointer;";
+  b.addEventListener("click", exportPerfCsv);
+  perfStatsEl.insertAdjacentElement("afterend", b);
+})();
+
+// ===== UI helpers =====
 function setStatus(msg, cls) {
   statusEl.textContent = msg;
   statusEl.className = cls || "";
 }
-
 function showFlag(msg) {
   flagBanner.textContent = msg;
   flagBanner.style.display = "block";
 }
-
 function clearFlag() {
   flagBanner.style.display = "none";
 }
 
 function reportViolation(type, details) {
-  chrome.runtime.sendMessage({
-    type: type,
-    data: { ...details, client_sent_at: Date.now() }
-  });
+  try {
+    const p = chrome.runtime.sendMessage({ type, data: { ...details, client_sent_at: Date.now() } });
+    if (p && p.catch) p.catch(() => {});
+  } catch (e) { console.error("[CP Proctor] could not reach background:", e); }
 }
 
-// ===== Manual model loading (works around the loadFromUri bug in
-// chrome-extension:// contexts) =====
+// ===== Model loading (manual — works around loadFromUri in chrome-extension://) =====
 async function loadModelManual(net, folderPrefix) {
   const manifestUrl = chrome.runtime.getURL(`models/${folderPrefix}-weights_manifest.json`);
   const shardUrl = chrome.runtime.getURL(`models/${folderPrefix}-shard1`);
 
   const manifestRes = await nativeFetch(manifestUrl);
   const manifest = await manifestRes.json();
-
   const shardRes = await nativeFetch(shardUrl);
   const shardBuffer = await shardRes.arrayBuffer();
 
@@ -115,11 +152,8 @@ async function loadModels() {
   try {
     setStatus("Loading face detection model…");
     await loadModelManual(faceapi.nets.tinyFaceDetector, "tiny_face_detector_model");
-
     setStatus("Loading landmark model…");
     await loadModelManual(faceapi.nets.faceLandmark68TinyNet, "face_landmark_68_tiny_model");
-
-    console.log("[CP Proctor] Models loaded successfully");
     setStatus("Models loaded — starting camera…", "ok");
   } catch (err) {
     console.error("[CP Proctor] Model load failed:", err);
@@ -128,16 +162,26 @@ async function loadModels() {
   }
 }
 
+function onCameraEnded() {
+  if (stopped) return;
+  stopped = true;
+  setStatus("Camera disconnected", "error");
+  showFlag("Camera lost — reconnect and restart the contest");
+  if (monitoring) {
+    reportViolation("CAMERA_LOST", { reason: "Camera stream ended (device unplugged or permission revoked)" });
+  }
+}
+
 async function startCamera() {
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({
+    cameraStream = await navigator.mediaDevices.getUserMedia({
       video: { width: 480, height: 360 },
       audio: false
     });
-    video.srcObject = stream;
-    return new Promise((resolve) => {
-      video.onloadedmetadata = () => resolve();
-    });
+    const track = cameraStream.getVideoTracks()[0];
+    if (track) track.addEventListener("ended", onCameraEnded);
+    video.srcObject = cameraStream;
+    return new Promise((resolve) => { video.onloadedmetadata = () => resolve(); });
   } catch (err) {
     console.error("[CP Proctor] Camera access failed:", err);
     setStatus("Camera access failed: " + err.message, "error");
@@ -145,10 +189,11 @@ async function startCamera() {
   }
 }
 
+window.addEventListener("beforeunload", () => {
+  if (cameraStream) cameraStream.getTracks().forEach((t) => t.stop());
+});
+
 // ===== Lighting =====
-// Samples the current video frame onto an offscreen canvas and returns
-// average luminance (0-255). Cheap enough to run every tick alongside
-// detection.
 const lightCanvas = document.createElement("canvas");
 lightCanvas.width = 80;
 lightCanvas.height = 60;
@@ -161,7 +206,6 @@ function sampleLightLevel() {
   let sum = 0;
   const pixelCount = data.length / 4;
   for (let i = 0; i < data.length; i += 4) {
-    // standard luminance weighting
     sum += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
   }
   return sum / pixelCount;
@@ -184,9 +228,8 @@ function updateLightMeter(level) {
   return q;
 }
 
-// ===== Calibration screen loop =====
 function runCalibrationLoop() {
-  if (monitoring) return; // stop once we've moved to monitoring
+  if (monitoring || stopped) return;
   const level = sampleLightLevel();
   if (level != null) {
     currentLightLevel = level;
@@ -200,16 +243,13 @@ function runCalibrationLoop() {
 }
 
 // ===== Gaze estimation from 68-point landmarks =====
-// Uses simple horizontal/vertical distance ratios between nose, eye
-// corners, and chin. This is a head-pose proxy, not true iris tracking,
-// but reliably catches sustained turns toward a phone/second monitor.
 function estimateGazeAway(landmarks) {
   const pts = landmarks.positions;
   const leftEyeOuter = pts[36];
   const rightEyeOuter = pts[45];
   const nose = pts[33];
   const chin = pts[8];
-  const browProxy = pts[27]; // top of nose bridge, near brow line
+  const browProxy = pts[27];
 
   const distToLeft = Math.hypot(nose.x - leftEyeOuter.x, nose.y - leftEyeOuter.y);
   const distToRight = Math.hypot(nose.x - rightEyeOuter.x, nose.y - rightEyeOuter.y);
@@ -218,19 +258,14 @@ function estimateGazeAway(landmarks) {
   const eyeLineY = (leftEyeOuter.y + rightEyeOuter.y) / 2;
   const chinDrop = chin.y - eyeLineY;
   const browRise = eyeLineY - browProxy.y;
-  // Guard: during a head turn, landmark foreshortening can shrink browRise
-  // toward zero, which blows up chinDrop/browRise into meaningless huge
-  // numbers (seen in testing: values like 279 instead of a sane ~1-3
-  // range). Only trust the vertical check when browRise is large enough
-  // to be a stable denominator; otherwise fall back to "not looking down"
-  // for this frame and let the horizontal check (which stays numerically
-  // stable) do the work instead.
+  // During a head turn foreshortening can shrink browRise toward zero and blow
+  // up chinDrop/browRise (seen in testing: ~279 instead of ~1-3). Only trust
+  // the vertical check when the denominator is stable.
   const MIN_BROW_RISE_PX = 8;
   const verticalRatio = browRise > MIN_BROW_RISE_PX ? chinDrop / browRise : 1;
 
   const turnedAway = horizontalRatio < GAZE_HORIZONTAL_RATIO_LOW || horizontalRatio > GAZE_HORIZONTAL_RATIO_HIGH;
   const lookedDown = verticalRatio > GAZE_VERTICAL_DROP_RATIO;
-
   return { away: turnedAway || lookedDown, horizontalRatio, verticalRatio };
 }
 
@@ -240,45 +275,52 @@ function drawDetection(detection, gazeAway) {
   overlay.height = video.videoHeight || 360;
   ctx.clearRect(0, 0, overlay.width, overlay.height);
   if (!detection) return;
-
   const { x, y, width, height } = detection.detection.box;
   ctx.strokeStyle = gazeAway ? "#dcdcaa" : "#6a9955";
   ctx.lineWidth = 2;
   ctx.strokeRect(x, y, width, height);
 }
 
-// ===== Main detection loop (runs after calibration passes) =====
-async function detectLoop() {
-  const frameStart = performance.now();
-
+// ===== One detection tick =====
+// ONE detector pass (detectAllFaces + landmarks). The old code ran
+// detectSingleFace().withFaceLandmarks() AND detectAllFaces() every tick —
+// two full detector passes per frame for the same information.
+async function runDetectionTick() {
   const level = sampleLightLevel();
   if (level != null) currentLightLevel = level;
   const lightBad = currentLightLevel != null && (currentLightLevel < LIGHT_MIN || currentLightLevel > LIGHT_MAX);
+  lightBadStreak = lightBad ? lightBadStreak + 1 : 0;
 
   const options = new faceapi.TinyFaceDetectorOptions({ inputSize: 224 });
-  const result = await faceapi
-    .detectSingleFace(video, options)
-    .withFaceLandmarks(true); // true = use tiny landmark net
-
-  // face-api's detectSingleFace only returns one face; for "multiple faces"
-  // we still need a count, so do a lightweight detectAllFaces pass too.
-  const allDetections = await faceapi.detectAllFaces(video, options);
+  const faces = await faceapi.detectAllFaces(video, options).withFaceLandmarks(true);
 
   const now = Date.now();
   let gazeAway = false;
 
-  // ----- No face -----
-  if (allDetections.length === 0) {
-    // Don't penalize the user for bad lighting hiding their face — warn
-    // locally instead of reporting a violation. This directly addresses
-    // "bad lighting = false positives, embarrassing".
+  if (faces.length === 0) {
+    multiFaceStreak = 0;
+    gazeAwayStreak = 0;
+
     if (lightBad) {
+      // Bad light hides faces — don't penalize that... but if it persists
+      // (hand/tape over the lens looks exactly like "too dark"), treat it as
+      // an obscured camera rather than letting it be a free bypass.
       noFaceStreak = 0;
-      showFlag("Lighting too poor to detect face — adjust lighting");
+      if (lightBadStreak >= LIGHT_BAD_STREAK_THRESHOLD) {
+        showFlag("Camera obscured or lighting unusable — fix it now");
+        if (now - noFaceFlaggedAt > RE_FLAG_COOLDOWN_MS) {
+          noFaceFlaggedAt = now;
+          reportViolation("FACE_NO_FACE_VIOLATION", {
+            reason: "Camera obscured or lighting unusable for a sustained period",
+            light_level: currentLightLevel,
+            camera_obscured: true
+          });
+        }
+      } else {
+        showFlag("Lighting too poor to detect face — adjust lighting");
+      }
     } else {
       noFaceStreak++;
-      multiFaceStreak = 0;
-      gazeAwayStreak = 0;
       if (noFaceStreak >= NO_FACE_STREAK_THRESHOLD && now - noFaceFlaggedAt > RE_FLAG_COOLDOWN_MS) {
         noFaceFlaggedAt = now;
         showFlag("No face detected");
@@ -289,9 +331,7 @@ async function detectLoop() {
       }
     }
     drawDetection(null, false);
-  }
-  // ----- Multiple faces -----
-  else if (allDetections.length > 1) {
+  } else if (faces.length > 1) {
     multiFaceStreak++;
     noFaceStreak = 0;
     gazeAwayStreak = 0;
@@ -300,53 +340,65 @@ async function detectLoop() {
       showFlag("Multiple faces detected");
       reportViolation("FACE_MULTIPLE_VIOLATION", {
         reason: "Multiple faces detected in webcam",
-        face_count: allDetections.length
+        face_count: faces.length
       });
     }
     drawDetection(null, false);
-  }
-  // ----- Exactly one face: run gaze check -----
-  else {
+  } else {
     noFaceStreak = 0;
     multiFaceStreak = 0;
 
-    if (result && result.landmarks) {
-      const gaze = estimateGazeAway(result.landmarks);
-      gazeAway = gaze.away;
+    const gaze = estimateGazeAway(faces[0].landmarks);
+    gazeAway = gaze.away;
 
-      if (gazeAway && !lightBad) {
-        gazeAwayStreak++;
-        if (gazeAwayStreak >= GAZE_STREAK_THRESHOLD && now - gazeFlaggedAt > RE_FLAG_COOLDOWN_MS) {
-          gazeFlaggedAt = now;
-          showFlag("Looking away from screen");
-          reportViolation("GAZE_VIOLATION", {
-            reason: "Sustained gaze/head turn away from screen",
-            horizontal_ratio: gaze.horizontalRatio,
-            vertical_ratio: gaze.verticalRatio
-          });
-        }
-      } else {
-        gazeAwayStreak = 0;
-        if (!lightBad) clearFlag();
+    if (gazeAway && !lightBad) {
+      gazeAwayStreak++;
+      if (gazeAwayStreak >= GAZE_STREAK_THRESHOLD && now - gazeFlaggedAt > RE_FLAG_COOLDOWN_MS) {
+        gazeFlaggedAt = now;
+        showFlag("Looking away from screen");
+        reportViolation("GAZE_VIOLATION", {
+          reason: "Sustained gaze/head turn away from screen",
+          horizontal_ratio: gaze.horizontalRatio,
+          vertical_ratio: gaze.verticalRatio
+        });
       }
-      drawDetection(result, gazeAway);
     } else {
-      drawDetection(null, false);
+      gazeAwayStreak = 0;
+      if (!lightBad) clearFlag();
     }
+    drawDetection(faces[0], gazeAway);
 
     if (lightBad) showFlag("Lighting too poor — adjust lighting");
   }
+}
 
-  // ----- Perf sample -----
-  const frameMs = performance.now() - frameStart;
-  perf.frameTimes.push(frameMs);
-  if (perf.frameTimes.length > perf.maxSamples) perf.frameTimes.shift();
-  if (perfStatsEl) {
-    const avg = perf.frameTimes.reduce((a, b) => a + b, 0) / perf.frameTimes.length;
-    perfStatsEl.textContent = `detect loop: ${frameMs.toFixed(0)}ms (avg ${avg.toFixed(0)}ms over ${perf.frameTimes.length} frames)`;
+// ===== Main loop =====
+// A thrown error used to end the loop permanently (and silently). Now every
+// tick is wrapped, the loop always reschedules, and repeated failure is
+// reported as CAMERA_LOST instead of quietly disabling monitoring.
+async function detectLoop() {
+  if (stopped) return;
+  const frameStart = performance.now();
+
+  try {
+    await runDetectionTick();
+    consecutiveErrors = 0;
+  } catch (err) {
+    consecutiveErrors++;
+    console.error("[CP Proctor] detection tick failed:", err);
+    showFlag("Detection error — retrying…");
+    if (consecutiveErrors === MAX_CONSECUTIVE_ERRORS) {
+      reportViolation("CAMERA_LOST", {
+        reason: "Face detection failed repeatedly",
+        error: String((err && err.message) || err)
+      });
+    }
   }
 
-  setTimeout(detectLoop, DETECT_INTERVAL_MS);
+  const frameMs = performance.now() - frameStart;
+  recordPerf(frameMs);
+  // Drift-corrected: keep ticks ~1s apart so the streak thresholds mean seconds.
+  if (!stopped) setTimeout(detectLoop, Math.max(0, DETECT_INTERVAL_MS - frameMs));
 }
 
 // ===== Flow control =====
